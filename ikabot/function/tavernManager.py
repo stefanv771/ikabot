@@ -14,6 +14,9 @@ from ikabot.helpers.pedirInfo import *
 from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.varios import *
+from ikabot.helpers.activityCoordinator import activity
+from ikabot.helpers.decorators import configurator, task
+from ikabot.helpers.taskConfig import asInt, requireOwnCity
 
 SATISFACTION_BUFFER = 5
 
@@ -91,20 +94,27 @@ class TavernManager:
         return next((w for l, w in consumption_values if l == level), 0)
 
     def _apply_level(self, city, tavern, target_level, tavern_data):
-        params = {
-            'action': 'CityScreen',
-            'function': 'assignWinePerTick',
-            'cityId': city['id'],
-            'position': tavern['position'],
-            'amount': target_level,
-            'backgroundView': 'city',
-            'currentCityId': city['id'],
-            'templateView': 'tavern',
-            'actionRequest': tavern_data['action_code'],
-            'ajax': '1',
-        }
-        self.session.post(params=params)
-        self._cache.pop(city['id'], None)
+        with activity(self.session):
+            fresh = self._get_tavern_data(city, tavern, force_refresh=True)
+            if not fresh or not fresh["action_code"] or not fresh["consumption_values"]:
+                raise ValueError("Cannot refresh tavern before changing serving level.")
+            if target_level > max(level for level, wine in fresh["consumption_values"]):
+                raise ValueError("Tavern capacity changed while waiting; please retry.")
+            tavern_data = fresh
+            params = {
+                'action': 'CityScreen',
+                'function': 'assignWinePerTick',
+                'cityId': city['id'],
+                'position': tavern['position'],
+                'amount': target_level,
+                'backgroundView': 'city',
+                'currentCityId': city['id'],
+                'templateView': 'tavern',
+                'actionRequest': tavern_data['action_code'],
+                'ajax': '1',
+            }
+            self.session.post(params=params)
+            self._cache.pop(city['id'], None)
 
     def _get_town_hall_data(self, city_id, city_data):
         town_hall_position = next(
@@ -171,7 +181,6 @@ class TavernManager:
 
     @staticmethod
     def _parse_signed_int(s):
-        # Integer that may carry a sign and thousands separators; e.g. "-1,234"
         negative = '-' in s
         digits = re.sub(r'\D', '', s)
         if not digits:
@@ -184,14 +193,11 @@ class TavernManager:
         s = s.strip().replace('\xa0', '').replace(' ', '')
         if not s or s in ('-', '.'):
             return 0.0
-        # Decide which separator is the decimal mark: whichever comes last.
         last_dot = s.rfind('.')
         last_comma = s.rfind(',')
         if last_comma > last_dot:
-            # comma is decimal mark
             s = s.replace('.', '').replace(',', '.')
         else:
-            # dot is decimal mark (or no decimal mark)
             s = s.replace(',', '')
         try:
             return float(s)
@@ -231,7 +237,7 @@ class TavernManager:
         results = []
 
         for i, city_id in enumerate(cities_ids):
-            # space out the cities, as modifyProduction does, instead of hitting the server back to back
+            # Pauza anti-ban intre cereri
             if i > 0:
                 wait(3, 4)
             city = cities[city_id]
@@ -362,19 +368,16 @@ class TavernManager:
         consumption_values = tavern_data['consumption_values']
         current_level = tavern_data['current_level']
 
-        # Calculate the maximum level available in the dropdown
         max_available_level = max((l for l, w in consumption_values), default=0)
-        
-        # apply the percentage
         target_level = int(max_available_level * (percentage / 100.0))
 
         current_wine = self._wine_at_level(consumption_values, current_level)
         new_wine = self._wine_at_level(consumption_values, target_level)
-        
+
         if target_level == current_level:
             print(f"  {city['name']}: already at L{current_level}({current_wine}/h)")
             return True
-            
+
         self._apply_level(city, tavern, target_level, tavern_data)
         print(f"  {city['name']}: L{current_level}({current_wine}/h) → L{target_level}({new_wine}/h) ({percentage}%)")
         return True
@@ -416,30 +419,8 @@ def _print_results_table(results):
     print()
 
 
-from ikabot.helpers.decorators import configurator, task
-from ikabot.helpers.taskConfig import asInt, requireOwnCity
-
-
 def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None, notification_mode=2, check_now=True):
-    """Checks the config of a tavernManager task (equilibrium mode) started from the CLI
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    run_hours : int
-        hours between checks, 0 checks once and stops
-    cities_ids : list or None
-        None checks all own cities
-    cities : dict
-        not needed, the names are fetched by the task
-    notification_mode : int
-        1 = every change, 2 = only errors, 3 = none
-    check_now : bool
-        always on from the CLI
-
-    Returns
-    -------
-    config : dict
-    """
+    """Checks the config of a tavernManager task started from the CLI"""
     if cities_ids is not None:
         if not isinstance(cities_ids, (list, tuple)) or not cities_ids:
             raise ValueError("cities_ids must be a non-empty list of city ids or null, got {!r}".format(cities_ids))
@@ -451,23 +432,14 @@ def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None, noti
     }
 
 
+def checked_status(run_hours):
+    return "Every {}h, last check {}".format(run_hours, time.strftime("%H:%M"))
+
+
 @task("tavernManager", prepare=prepare_tavernManager)
 def do_tavernManager(session, run_hours, cities_ids=None, cities=None, notification_mode=2, check_now=True):
-    """
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    run_hours : int
-        hours between checks, 0 checks once and stops
-    cities_ids : list or None
-        None checks all own cities
-    cities : dict or None
-        the cities' data as returned by getIdsOfCities; None fetches it on each check
-    notification_mode : int
-    check_now : bool
-        False when the configurator already ran the first check
-    """
     mgr = TavernManager(session, notification_mode)
+
     def run_check():
         if cities is not None and cities_ids is not None:
             return mgr.process_equilibrium(cities_ids, cities)
@@ -494,20 +466,8 @@ def do_tavernManager(session, run_hours, cities_ids=None, cities=None, notificat
         session.setStatus(checked_status(run_hours))
 
 
-def checked_status(run_hours):
-    return "Every {}h, last check {}".format(run_hours, time.strftime("%H:%M"))
-
-
 @configurator
 def tavernManager(session, event, stdin_fd, predetermined_input):
-    """
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    event : multiprocessing.Event
-    stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
-    """
     banner()
 
     print("=" * 60)
@@ -562,7 +522,7 @@ def _run_set_mode(session):
     print("Enter the consumption percentage (0-100%):")
     print("e.g., 100 for maximum, 0 for none, 50 for half.")
     percentage = read(msg="Percentage: ", min=0, max=100, digit=True, default=100)
-    
+
     print()
     print(f"Will set {len(cities_to_process)} cities to {percentage}% consumption")
     print()
@@ -579,7 +539,7 @@ def _run_set_mode(session):
     print()
 
     mgr = TavernManager(session)
-    
+
     success_count = sum(1 for city in cities_to_process if mgr.set_tavern_simple(city, percentage))
 
     print()
@@ -672,7 +632,6 @@ def _run_equilibrium_mode(session):
         "session": session,
         "run_hours": run_hours,
         "cities_ids": None if all_cities else cities_ids,
-        # no "cities": the task fetches them on each check, so the saved config stays small
         "notification_mode": notification_mode,
         "check_now": False,
     }
