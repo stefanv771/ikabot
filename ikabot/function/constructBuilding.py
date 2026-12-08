@@ -1,17 +1,42 @@
-from ikabot.helpers.decorators import configurator, task
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
-
 
 import json
 import re
 
 from ikabot.config import *
 from ikabot.helpers.botComm import sendToBot
+from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.gui import *
 from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.varios import addThousandSeparator, wait
+from ikabot.helpers.getJson import getCity
+from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asInt, getCityById, requireOwnCity
-from ikabot.helpers.varios import addThousandSeparator, getDateTime
+from ikabot.function.constructionList import (
+    _constructionRequirements,
+    sendResourcesMenu,
+    sendResourcesNeeded,
+)
+from ikabot.helpers.planRoutes import getMinimumWaitingTime
+from ikabot.helpers.activityCoordinator import activity
+
+
+def supplyBuildingResources(session, city, costs):
+    """Collect transport choices without sending or waiting in the menu."""
+    required = _constructionRequirements(session, city, costs)
+    missing = [max(0, need - have) for need, have in zip(required, city["availableResources"])]
+    if not any(missing):
+        return {"origins": None, "missing": missing, "useFreighters": False}
+    print("\nAutomatically transport missing resources? [Y/n]")
+    if read(values=["y", "Y", "n", "N", ""]).lower() == "n":
+        return None
+    print("Ship type: (1) Trade ships (2) Freighters")
+    ship_type = read(min=1, max=2, digit=True, default=1)
+    origins, proceed = sendResourcesMenu(session, city["id"], missing)
+    if not proceed or not origins:
+        return None
+    return {"origins": origins, "missing": missing, "useFreighters": ship_type == 2}
 
 
 def parseBuildingCosts(html_block):
@@ -48,29 +73,14 @@ def splitBuildingBlocks(html):
 
 
 def buildable_buildings(session, city):
-    """The buildings that can be built in the free places of the city
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    city : dict
-
-    Returns
-    -------
-    (buildings, action_request) : tuple
-        buildings: {"building" (technical name), "name", "buildingId", "type" (the kind of
-        place), "costs", "canAfford"}; action_request: the one the game sent last
-    """
-    # list of free spaces in the selected city
     free_spaces = [
         buildings
         for buildings in city["position"]
         if buildings["building"] == "empty"
     ]
 
-    # get a list of all the posible buildings that can be built
     buildings = []
     seen_ids = set()
-    # different buildings can be built in different areas
     current_action_request = actionRequest
     type_spaces = ["sea", "land", "shore", "wall", "dockyard"]
     for type_space in type_spaces:
@@ -79,8 +89,6 @@ def buildable_buildings(session, city):
             for free_space in free_spaces
             if free_space["type"] == type_space
         ]
-        # Iterate through available slots for this surface type until an active/unlocked slot is found.
-        # Slots like position 13 require specific research (e.g., Bureaucracy) and will return empty HTML if locked.
         for free_space_of_type in free_spaces_of_type:
             params = {
                 "view": "buildingGround",
@@ -94,7 +102,6 @@ def buildable_buildings(session, city):
             buildings_response = session.post(params=params, noIndex=True)
             parsed_response = json.loads(buildings_response, strict=False)
 
-            # Extract fresh actionRequest from the response
             try:
                 update_global = [item for item in parsed_response if item[0] == 'updateGlobalData']
                 if update_global:
@@ -110,7 +117,6 @@ def buildable_buildings(session, city):
 
             html = buildings_response[1]
             blocks = splitBuildingBlocks(html)
-            # Skip slot if the server returned empty content (e.g., locked slot or special restriction)
             if len(blocks) == 0:
                 continue
 
@@ -147,14 +153,12 @@ def buildable_buildings(session, city):
                         "canAfford": can_afford,
                     }
                 )
-            # Stop checking remaining slots of this surface type once build options are retrieved
             if len(blocks) > 0:
                 break
     return buildings, current_action_request
 
 
 def free_places(city, building):
-    """The free places of the city where ``building`` can go"""
     return [
         position_id
         for position_id in city["position"]
@@ -163,239 +167,239 @@ def free_places(city, building):
     ]
 
 
-def missing_text(city, building):
-    """What the city lacks to build it, e.g. "1.200 Marble (has 300)\""""
-    return ", ".join(
-        "{} {} (has {})".format(addThousandSeparator(cost - city["availableResources"][i]), materials_names[i],
-                                addThousandSeparator(city["availableResources"][i]))
-        for i, cost in enumerate(building["costs"])
-        if cost > city["availableResources"][i]
-    )
-
-
-def choose_building(session, city, value, position=None):
-    """The building to build and the place for it
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    city : dict
-    value : str or int
-        the building's technical name (museum), its name in the game or its id
-    position : int or None
-        a free place of the city for it; None takes the first one
-
-    Returns
-    -------
-    (building, place, action_request) : tuple
-    """
-    buildings, action_request = buildable_buildings(session, city)
-    if not buildings:
-        raise ValueError("no building can be built in {}".format(city["name"]))
-    text = str(value).strip().lower()
-    building = next((b for b in buildings if text in (b["building"].lower(), b["name"].lower(), str(b["buildingId"]))), None)
-    if building is None:
-        raise ValueError("building {!r} cannot be built in {}. Buildings: {}".format(
-            value, city["name"], ", ".join("{} = {}".format(b["building"], b["name"]) for b in buildings)))
-    if not building["canAfford"]:
-        raise ValueError("{} lacks resources to build {}: {}".format(city["name"], building["name"], missing_text(city, building)))
-    places = free_places(city, building)
-    if not places:
-        raise ValueError("{} has no free place for {}".format(city["name"], building["name"]))
-    if position is None:
-        return building, places[0], action_request
-    place = next((p for p in places if int(p["position"]) == int(position)), None)
-    if place is None:
-        raise ValueError("position {} is not a free place for {} in {}. Free places for it: {}".format(
-            position, building["name"], city["name"], ", ".join(str(p["position"]) for p in places)))
-    return building, place, action_request
-
-
-def prepare_constructBuilding(session, city_id=None, building=None, position=None, show_results=False):
-    """Checks the config of a constructBuilding task started from the CLI
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    city_id : int or str
-        one of your cities
-    building : str
-        the building's technical name (museum), its name in the game or its id
-    position : int
-        a free place of the city for it; null takes the first one
-    show_results : bool
-        the menu shows the game's answer and waits for Enter; never from the CLI
-
-    Returns
-    -------
-    config : dict
-    """
+def prepare_constructBuilding(session, city_id=None, building=None, position=None, **kwargs):
+    """Permite lansarea din CLI / IPC"""
     if city_id is None:
         raise ValueError("city_id is needed")
-    if building is None or not str(building).strip():
-        raise ValueError("building is needed: its technical name (museum), its name in the game or its id")
     city_id = requireOwnCity(session, city_id, "city_id")
-    if position is not None:
-        position = asInt(position, "position", minimum=0)
-    chosen, place, _ = choose_building(session, getCityById(session, city_id), building, position)
-    return {"city_id": city_id, "building": chosen["building"], "position": position}
+    city = getCityById(session, city_id)
+    buildings, _ = buildable_buildings(session, city)
+    text = str(building).strip().lower()
+    chosen = next((b for b in buildings if text in (b["building"].lower(), b["name"].lower(), str(b["buildingId"]))), None)
+    if not chosen:
+        raise ValueError(f"Building {building} cannot be built in {city.get('name', city_id)}")
+    places = free_places(city, chosen)
+    if not places:
+        raise ValueError(f"No free place for {chosen['name']}")
+    pos = int(position) if position is not None else int(places[0]["position"])
+    opt = next((p for p in places if int(p["position"]) == pos), places[0])
+    return {
+        "city": city,
+        "building": chosen,
+        "option": opt,
+        "current_action_request": actionRequest,
+        "supply": {"origins": None, "missing": [0] * len(materials_names), "useFreighters": False},
+    }
 
 
 @task("constructBuilding", prepare=prepare_constructBuilding)
-def do_constructBuilding(session, city_id=None, building=None, position=None, show_results=False):
-    """Builds a building once in a free place of the city
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    city_id : str
-    building : str
-    position : int or None
-    show_results : bool
-    """
-    city = getCityById(session, city_id)
-    try:
-        chosen, place, current_action_request = choose_building(session, city, building, position)
-    except ValueError as e:
-        msg = "Nothing was built: {}".format(e)
-        session.setStatus(msg)
-        if show_results:
-            print(msg)
-            enter()
-        else:
-            sendToBot(session, msg)
-        return
-
-    # build it
-    params = {
-        "action": "BuildNewBuilding",
-        "cityId": city["id"],
-        "position": place["position"],
-        "building": chosen["buildingId"],
-        "backgroundView": "city",
-        "currentCityId": city["id"],
-        "templateView": "buildingGround",
-        "actionRequest": current_action_request,
-        "ajax": "1",
-    }
-    buildings_response = session.post(params=params, noIndex=True)
-    response_data = json.loads(buildings_response, strict=False)
-    msg = None
-    rejected = False
-    for item in response_data:
-        if item[0] == 'provideFeedback':
-            for feedback in item[1]:
-                if feedback.get('text'):
-                    msg = feedback['text']
-                    rejected = feedback.get("type") == 11
-                    break
-            if msg:
-                break
-    if not msg:
-        msg = "Building process completed."
-    status = "{}: {} at position {}: {} @{}".format(city["name"], chosen["name"], place["position"], msg, getDateTime())
-    session.setStatus(status)
-    if show_results:
-        print(msg)
-        enter()
-    elif rejected:
-        sendToBot(session, status)
-
-
-@configurator(blocking=True)
-def constructBuilding(session, event, stdin_fd, predetermined_input):
-    """
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    event : multiprocessing.Event
-    stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
-    """
-    banner()
-
-    print("City where to build:")
-    city = chooseCity(session)
-    banner()
-
-    buildings, _ = buildable_buildings(session, city)
-
-    if len(buildings) == 0:
-        print("No building can be built.")
-        enter()
-        return None
-
-    # show list of buildings to the user with color coding
-    while True:
-        banner()
-        print("What building do you want to build?\n")
-        i = 0
-        for building in buildings:
-            i += 1
-            color = bcolors.GREEN if building["canAfford"] else bcolors.RED
-            print(
-                "({:d}) {}{}{}".format(
-                    i, color, building["name"], bcolors.ENDC
-                )
-            )
-        print(
-            "\n{}Green{} = can afford | {}Red{} = insufficient resources | (0) Exit".format(
-                bcolors.GREEN, bcolors.ENDC, bcolors.RED, bcolors.ENDC
-            )
+def buildInBackground(session, city, building, option, current_action_request, supply):
+    setInfoSignal(session, f"Build {building['name']} in {city.get('name', city.get('id', ''))}")
+    
+    # 1. Daca lipsesc resurse, trimitem navele de transport
+    if supply and supply.get("origins"):
+        session.setStatus("Sending construction resources")
+        sendResourcesNeeded(
+            session,
+            city["id"],
+            supply["origins"],
+            supply["missing"],
+            useFreighters=supply.get("useFreighters", False),
         )
-        selected_building_index = read(min=0, max=i)
-        if selected_building_index == 0:
-            return None
-        selected_building = buildings[selected_building_index - 1]
 
-        if not selected_building["canAfford"]:
-            banner()
-            print("{}Insufficient resources to build: {}{}".format(bcolors.RED, selected_building["name"], bcolors.ENDC))
-            print("\nMissing resources:")
-            any_missing = False
-            for idx, cost in enumerate(selected_building["costs"]):
-                if cost == 0:
-                    continue
-                have = city["availableResources"][idx]
-                if have >= cost:
-                    continue
-                missing = cost - have
-                any_missing = True
-                print(
-                    "- {}{}: {} {}(have: {}){}".format(
-                        materials_names[idx],
-                        bcolors.RED,
-                        addThousandSeparator(missing),
-                        bcolors.STONE,
-                        addThousandSeparator(have),
-                        bcolors.ENDC,
-                    )
-                )
-            if not any_missing:
-                print("You have enough resources for this building.")
-            print("\nPress Enter to return to the menu...")
-            enter()
-            continue
-        else:
+    # 2. Asteptam ca resursele sa soseasca in oras
+    while True:
+        city = getCity(session.get(city_url + str(city["id"])))
+        slot = next((b for b in city["position"] if b["position"] == option["position"]), None)
+        if slot is None or slot["building"] != "empty":
+            sendToBot(session, f"{city.get('name', '')}: Construction cancelled (position {option['position']} is no longer empty).")
+            return
+
+        required = _constructionRequirements(session, city, building["costs"])
+        if all(have >= need for have, need in zip(city["availableResources"], required)):
             break
-    building = selected_building
-    banner()
-    print("{}\n".format(building["name"]))
-    options = free_places(city, building)
-    if len(options) == 1:
-        option = options[0]
-    else:
-        print("In which position do you want to build?\n")
-        i = 0
-        for option in options:
-            i += 1
-            print("({:d}) {}".format(i, option["position"]))
-        selected_building_index = read(min=1, max=i)
-        option = options[selected_building_index - 1]
+
+        seconds = getMinimumWaitingTime(session)
+        if seconds <= 0:
+            sendToBot(session, f"{city.get('name', '')}: Construction cancelled (insufficient resources and no transport detected).")
+            return
+            
+        session.setStatus("Waiting for construction resources to arrive")
+        wait(seconds + 5)
+
+    # 3. Coordonam actiunea pe sesiune si trimitem comanda de constructie
+    with activity(session):
+        response_raw = session.post(
+            params={
+                "view": "buildingGround",
+                "cityId": city["id"],
+                "position": option["position"],
+                "backgroundView": "city",
+                "currentCityId": city["id"],
+                "actionRequest": current_action_request,
+                "ajax": "1",
+            },
+            noIndex=True,
+        )
+        response = json.loads(response_raw, strict=False)
+        fresh_html = None
+        for item in response:
+            if item[0] == "updateGlobalData":
+                current_action_request = item[1].get("actionRequest", current_action_request)
+            elif item[0] == "changeView" and isinstance(item[1], list):
+                fresh_html = item[1][1]
+
+        fresh_block = next(
+            (block for block in splitBuildingBlocks(fresh_html or "") if block["type"] == building["building"]),
+            None,
+        )
+        if fresh_block is None:
+            sendToBot(session, f"{city.get('name', '')}: {building['name']} is no longer available in the selected position.")
+            return
+
+        fresh_costs = parseBuildingCosts(fresh_block["html"])
+        city = getCity(session.get(city_url + str(city["id"])))
+        slot = next((b for b in city["position"] if b["position"] == option["position"]), None)
+        if slot is None or slot["building"] != "empty":
+            sendToBot(session, f"{city.get('name', '')}: Construction cancelled (position is no longer empty).")
+            return
+
+        required = _constructionRequirements(session, city, fresh_costs)
+        if any(have < need for have, need in zip(city["availableResources"], required)):
+            sendToBot(session, f"{city.get('name', '')}: Resources changed; construction cancelled to protect reserve.")
+            return
+
+        params = {
+            "action": "BuildNewBuilding",
+            "cityId": city["id"],
+            "position": option["position"],
+            "building": building["buildingId"],
+            "backgroundView": "city",
+            "currentCityId": city["id"],
+            "templateView": "buildingGround",
+            "actionRequest": current_action_request,
+            "ajax": "1",
+        }
+        buildings_response = session.post(params=params, noIndex=True)
+        response_data = json.loads(buildings_response, strict=False)
+        msg = None
+        for item in response_data:
+            if item[0] == "provideFeedback":
+                for feedback in item[1]:
+                    if feedback.get("text"):
+                        msg = feedback["text"]
+                        break
+                if msg:
+                    break
+        if not msg:
+            msg = f"Construction started for {building['name']} in {city.get('name', city['id'])}."
+        sendToBot(session, msg)
+
+
+@configurator
+def constructBuilding(session, event, stdin_fd, predetermined_input):
+    try:
         banner()
 
-    # the task builds it while the menu waits and shows the game's answer
-    return {
-        "session": session,
-        "city_id": str(city["id"]),
-        "building": building["building"],
-        "position": int(option["position"]),
-        "show_results": True,
-    }
+        print("City where to build:")
+        city = chooseCity(session)
+        banner()
+
+        free_spaces = [
+            buildings
+            for buildings in city["position"]
+            if buildings["building"] == "empty"
+        ]
+
+        buildings, current_action_request = buildable_buildings(session, city)
+
+        if len(buildings) == 0:
+            print("No building can be built.")
+            enter()
+            event.set()
+            return None
+
+        while True:
+            banner()
+            print("What building do you want to build?\n")
+            i = 0
+            for b in buildings:
+                i += 1
+                color = bcolors.GREEN if b["canAfford"] else bcolors.RED
+                print("({:d}) {}{}{}".format(i, color, b["name"], bcolors.ENDC))
+            print(
+                "\n{}Green{} = can afford | {}Red{} = insufficient resources | (0) Exit".format(
+                    bcolors.GREEN, bcolors.ENDC, bcolors.RED, bcolors.ENDC
+                )
+            )
+            selected_building_index = read(min=0, max=i)
+            if selected_building_index == 0:
+                event.set()
+                return None
+            selected_building = buildings[selected_building_index - 1]
+
+            if not selected_building["canAfford"]:
+                banner()
+                print("{}Insufficient resources to build: {}{}".format(bcolors.RED, selected_building["name"], bcolors.ENDC))
+                print("\nMissing resources:")
+                for idx, cost in enumerate(selected_building["costs"]):
+                    if cost == 0:
+                        continue
+                    have = city["availableResources"][idx]
+                    if have >= cost:
+                        continue
+                    missing = cost - have
+                    print(
+                        "- {}{}: {} {}(have: {}){}".format(
+                            materials_names[idx],
+                            bcolors.RED,
+                            addThousandSeparator(missing),
+                            bcolors.STONE,
+                            addThousandSeparator(have),
+                            bcolors.ENDC,
+                        )
+                    )
+                supplied = supplyBuildingResources(session, city, selected_building["costs"])
+                if supplied is None:
+                    continue
+                break
+            else:
+                city = getCity(session.get(city_url + str(city["id"])))
+                supplied = supplyBuildingResources(session, city, selected_building["costs"])
+                if supplied is None:
+                    continue
+                break
+
+        building = selected_building
+        banner()
+        print("{}\n".format(building["name"]))
+        options = free_places(city, building)
+        if not options:
+            print("No free position remains for this building.")
+            enter()
+            return None
+
+        if len(options) == 1:
+            option = options[0]
+        else:
+            print("In which position do you want to build?\n")
+            i = 0
+            for opt in options:
+                i += 1
+                print("({:d}) {}".format(i, opt["position"]))
+            selected_index = read(min=1, max=i)
+            option = options[selected_index - 1]
+            banner()
+
+        print("Construction queued in background. You can return to the main menu.")
+        return {
+            "session": session,
+            "city": city,
+            "building": building,
+            "option": option,
+            "current_action_request": current_action_request,
+            "supply": supplied,
+        }
+    except KeyboardInterrupt:
+        event.set()
+        return None
