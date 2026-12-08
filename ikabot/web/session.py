@@ -1,3 +1,23 @@
+
+Am verificat noul `session.py` de la ei și **am deja varianta ta modificată** din conversația noastră (exact cele `+19` linii din diff-ul tău!).
+
+### Ce au adăugat ei nou în acest update (`session.py`):
+1. **`GAMEFORGE_COOKIES` și `__restore_cookies()`:** Rezolvă eroarea `CookieConflictError` (când `PHPSESSID` se dubla între lobby și serverul de joc).
+2. **Protecție multi-cont în `__closeIkabot()`:** Metodele `__accountKey`, `__parentOwnedByOtherAccount` și `__accountTaskPids` ca să nu închidă task-urile altor conturi când un cont își pierde sesiunea.
+3. **`Session.from_saved()` și `parse_world_spec()`:** Permite logarea automată non-interactivă din CLI / `ipc.py` / `task_relaunch`.
+
+### Ce conține modificarea ta (toate cele 19 linii ale tale):
+1. Importul `from ikabot.helpers.activityCoordinator import coordinated_request, operation_active`.
+2. Decoratorul `@coordinated_request` pe `get()` și `post()`.
+3. Protecția `if operation_active():` în caz de mentenanță, `ConnectionError` și `Timeout` în `get()` și `post()`, ca să nu blocheze lock-ul între procese.
+
+*(Dacă nu ai mai adăugat altceva nou în `session.py` față de varianta pe care mi-ai dat-o anterior, mai jos ai deja codul complet fuzionat, gata de pus în repo!)*
+
+---
+
+### Codul complet `ikabot/web/session.py` (Upstream nou + `activityCoordinator`-ul tău):
+
+```python
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
@@ -44,6 +64,7 @@ from ikabot.helpers.varios import getDateTime, lastloginTimetoString
 from ikabot.web.warmPool import ConnectionWarmer, WarmAdapter
 from ikabot.helpers.apiComm import getNewBlackBoxToken
 from ikabot.helpers.lobbyDecaptcha import break_interactive_captcha
+from ikabot.helpers.activityCoordinator import coordinated_request, operation_active
 
 # cookies of the lobby login, which sets gf-token-production on .gameforge.com itself
 GAMEFORGE_COOKIES = ("gf-token-production", "gf_pz_token")
@@ -1471,6 +1492,7 @@ class Session:
         self.setSessionData(sessionData)
         return token
 
+    @coordinated_request
     def get(
         self, url='', params={}, ignoreExpire=False, noIndex=False, fullResponse=False, noQuery=False, **kwargs
     ):
@@ -1562,6 +1584,8 @@ class Session:
                         return response if fullResponse else html
 
                 if self.__test_server_maintenace(html):
+                    if operation_active():
+                        raise RuntimeError("World maintenance: coordinated action stopped; retry after maintenance.")
                     self.logger.warning("Ikariam world backup is in progress, waiting 10 mins.")
                     time.sleep(10 * 60)
                     raise requests.exceptions.ConnectionError  # repeat after 10 minutes
@@ -1594,6 +1618,9 @@ class Session:
             except AssertionError:
                 self.__sessionExpired()
             except requests.exceptions.ConnectionError:
+                # Do not hold the action gate through network backoff or replay an ambiguous action.
+                if operation_active():
+                    raise
                 if self._warmer is not None and not warm_retried:
                     # Ikariam can close a connection opened in advance just as it is used, try again at once
                     warm_retried = True
@@ -1601,9 +1628,13 @@ class Session:
                 self.logger.warning(f"Connection error occured, retrying in {ConnectionError_wait}s\n{str(params) + ' --> ' + url}")
                 time.sleep(ConnectionError_wait)
             except requests.exceptions.Timeout:
+                # Do not hold the action gate through network backoff or replay an ambiguous action.
+                if operation_active():
+                    raise
                 self.logger.warning(f"5 minute timeout occured on request, retrying in {ConnectionError_wait}s\n{str(params) + ' --> ' + url}")
                 time.sleep(ConnectionError_wait)
 
+    @coordinated_request
     def post(
         self, url='', payloadPost={}, params={}, ignoreExpire=False, noIndex=False, fullResponse = False, noQuery=False, **kwargs
     ):
@@ -1708,6 +1739,8 @@ class Session:
                         return response if fullResponse else resp
 
                 if self.__test_server_maintenace(resp):
+                    if operation_active():
+                        raise RuntimeError("World maintenance: coordinated action stopped; retry after maintenance.")
                     self.logger.warning("Ikariam world backup is in progress, waiting 10 mins.")
                     time.sleep(10 * 60)
                     raise requests.exceptions.ConnectionError  # repeat after 10 minutes
@@ -1766,6 +1799,9 @@ class Session:
             except AssertionError:
                 self.__sessionExpired()
             except requests.exceptions.ConnectionError:
+                # Do not hold the action gate through network backoff or replay an ambiguous action.
+                if operation_active():
+                    raise
                 if self._warmer is not None and not warm_retried:
                     # Ikariam can close a connection opened in advance just as it is used, try again at once
                     warm_retried = True
@@ -1773,6 +1809,9 @@ class Session:
                 self.logger.warning(f"Connection error occured, retrying in {ConnectionError_wait}s\n{str(params) + ' --> ' + url}")
                 time.sleep(ConnectionError_wait)
             except requests.exceptions.Timeout:
+                # Do not hold the action gate through network backoff or replay an ambiguous action.
+                if operation_active():
+                    raise
                 self.logger.warning(f"5 minute timeout occured on request, retrying in {ConnectionError_wait}s\n{str(params) + ' --> ' + url}")
                 time.sleep(ConnectionError_wait)
 
@@ -1901,7 +1940,7 @@ class Session:
                 requests.cookies.cookiejar_from_dict(
                     cookie_dict, cookiejar=self.s.cookies, overwrite=True
                 )
-                self.__update_proxy(sessionData=session_data)
+                self.__update_proxy(sessionData=sessionData)
                 self.s.headers.clear()
                 self.s.headers.update(self.headers)
                 return True
