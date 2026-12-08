@@ -168,6 +168,11 @@ SECONDS_IN_HOUR = 60 * 60
 # Deprecated: set IKABOT_WEB_PORT=ask instead
 enable_CustomPort = False
 
+# Activity Coordinator settings (pentru coordonarea task-urilor intre procese)
+ACTIVITY_COORDINATOR_DIRECTORY = os.path.expanduser("~/.ikabot/activity")
+MANUAL_ACTIVITY_IDLE_SECONDS = int(os.getenv("MANUAL_ACTIVITY_IDLE_SECONDS", "180"))
+ACTIVITY_ACTION_GAP_SECONDS = (1.5, 3.5)
+
 user_agents = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.3",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.3",
