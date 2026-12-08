@@ -1,23 +1,3 @@
-
-Am verificat noul `session.py` de la ei și **am deja varianta ta modificată** din conversația noastră (exact cele `+19` linii din diff-ul tău!).
-
-### Ce au adăugat ei nou în acest update (`session.py`):
-1. **`GAMEFORGE_COOKIES` și `__restore_cookies()`:** Rezolvă eroarea `CookieConflictError` (când `PHPSESSID` se dubla între lobby și serverul de joc).
-2. **Protecție multi-cont în `__closeIkabot()`:** Metodele `__accountKey`, `__parentOwnedByOtherAccount` și `__accountTaskPids` ca să nu închidă task-urile altor conturi când un cont își pierde sesiunea.
-3. **`Session.from_saved()` și `parse_world_spec()`:** Permite logarea automată non-interactivă din CLI / `ipc.py` / `task_relaunch`.
-
-### Ce conține modificarea ta (toate cele 19 linii ale tale):
-1. Importul `from ikabot.helpers.activityCoordinator import coordinated_request, operation_active`.
-2. Decoratorul `@coordinated_request` pe `get()` și `post()`.
-3. Protecția `if operation_active():` în caz de mentenanță, `ConnectionError` și `Timeout` în `get()` și `post()`, ca să nu blocheze lock-ul între procese.
-
-*(Dacă nu ai mai adăugat altceva nou în `session.py` față de varianta pe care mi-ai dat-o anterior, mai jos ai deja codul complet fuzionat, gata de pus în repo!)*
-
----
-
-### Codul complet `ikabot/web/session.py` (Upstream nou + `activityCoordinator`-ul tău):
-
-```python
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
